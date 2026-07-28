@@ -25,16 +25,27 @@ pub struct LspPluginsScopeContainer<TEnvironment: Environment> {
   plugin_resolver: Rc<plugins::PluginResolver<TEnvironment>>,
   plugins_scope_by_config: RefCell<HashMap<String, Rc<ScopeCell<TEnvironment>>>>,
   config_override: Option<PathBuf>,
+  no_gitignore: bool,
 }
 
 impl<TEnvironment: Environment> LspPluginsScopeContainer<TEnvironment> {
-  pub fn new(environment: TEnvironment, plugin_resolver: Rc<plugins::PluginResolver<TEnvironment>>, config_override: Option<PathBuf>) -> Self {
+  pub fn new(
+    environment: TEnvironment,
+    plugin_resolver: Rc<plugins::PluginResolver<TEnvironment>>,
+    config_override: Option<PathBuf>,
+    no_gitignore: bool,
+  ) -> Self {
     Self {
       environment,
       plugin_resolver,
       plugins_scope_by_config: Default::default(),
       config_override,
+      no_gitignore,
     }
+  }
+
+  pub fn no_gitignore(&self) -> bool {
+    self.no_gitignore
   }
 
   pub async fn shutdown(&self) {

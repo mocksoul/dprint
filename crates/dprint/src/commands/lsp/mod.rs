@@ -46,6 +46,7 @@ use tower_lsp::lsp_types::TextEdit;
 use url::Url;
 
 use crate::arg_parser::CliArgs;
+use crate::arg_parser::LspSubCommand;
 use crate::environment::Environment;
 use crate::plugins::PluginResolver;
 
@@ -184,7 +185,7 @@ async fn handle_format_request<TEnvironment: Environment>(
     .map(|p| p.into_path_buf())
     .unwrap_or(request.file_path);
 
-  if !scope.can_format_for_editor(&request.file_path) {
+  if !scope.can_format_for_editor(&request.file_path, scope_container.no_gitignore()) {
     log_debug!(environment, "Excluded file: {}", request.file_path.display());
     return Ok(None);
   }
@@ -216,13 +217,14 @@ pub async fn run_language_server<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
+  cmd: &LspSubCommand,
 ) -> anyhow::Result<()> {
   let stdin = tokio::io::stdin();
   let stdout = tokio::io::stdout();
   let (tx, rx) = mpsc::unbounded_channel();
 
   let config_path = args.config.as_ref().map(|config| environment.cwd().join(config));
-  let recv_task = start_message_handler(environment, plugin_resolver, config_path, rx);
+  let recv_task = start_message_handler(environment, plugin_resolver, config_path, cmd.no_gitignore, rx);
 
   let environment = environment.clone();
   let lsp_task = dprint_core::async_runtime::spawn(async move {
@@ -242,6 +244,7 @@ fn start_message_handler<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   config_override: Option<PathBuf>,
+  no_gitignore: bool,
   mut rx: mpsc::UnboundedReceiver<ChannelMessage>,
 ) -> JoinHandle<()> {
   // tower_lsp requires Backend to implement Send and Sync, but
@@ -250,7 +253,12 @@ fn start_message_handler<TEnvironment: Environment>(
   let max_cores = environment.max_threads();
   let concurrency_limiter = Rc::new(Semaphore::new(std::cmp::max(1, max_cores - 1)));
   let environment = environment.clone();
-  let scope_container = Rc::new(LspPluginsScopeContainer::new(environment.clone(), plugin_resolver.clone(), config_override));
+  let scope_container = Rc::new(LspPluginsScopeContainer::new(
+    environment.clone(),
+    plugin_resolver.clone(),
+    config_override,
+    no_gitignore,
+  ));
   let config_completions = Rc::new(ConfigCompletions::new(environment.clone(), scope_container.clone()));
   dprint_core::async_runtime::spawn(async move {
     let mut pending_tokens = PendingTokens::default();
@@ -1182,15 +1190,84 @@ mod test {
     });
   }
 
+  #[test]
+  fn should_format_gitignored_files_with_no_gitignore() {
+    let environment = TestEnvironmentBuilder::new()
+      .add_remote_wasm_plugin()
+      .with_default_config(|c| {
+        c.add_remote_wasm_plugin().add_includes("**/*.txt").add_excludes("excluded_file.txt");
+      })
+      .initialize()
+      .build();
+    environment.write_file(".gitignore", "gitignored_file.txt").unwrap();
+
+    environment.clone().run_in_runtime(async move {
+      let (backend, recv_task, test_client) = setup_backend_with_options(environment.clone(), None, true);
+      let backend = Rc::new(backend);
+      let run_test_task = dprint_core::async_runtime::spawn({
+        async move {
+          backend
+            .initialize(InitializeParams {
+              process_id: Some(std::process::id()),
+              ..Default::default()
+            })
+            .await
+            .unwrap();
+          backend.initialized(InitializedParams {}).await;
+
+          // The editor asked for this file, so the gitignore no longer applies.
+          let file_uri = Url::parse("file:///gitignored_file.txt").unwrap();
+          did_open!(backend, file_uri, "testing");
+          assert_format!(
+            backend,
+            file_uri,
+            Some(vec![TextEdit {
+              range: Range::new(Position::new(0, 7), Position::new(0, 7)),
+              new_text: "_formatted".to_string()
+            }])
+          );
+
+          // Config excludes describe what dprint owns, so they still hold.
+          let excluded_uri = Url::parse("file:///excluded_file.txt").unwrap();
+          did_open!(backend, excluded_uri, "testing");
+          assert_format!(backend, excluded_uri, None);
+
+          backend.shutdown().await.unwrap();
+        }
+      });
+
+      try_join!(recv_task, run_test_task).unwrap();
+
+      assert_eq!(
+        test_client.take_messages(),
+        vec![
+          (
+            MessageType::INFO,
+            format!("dprint {} ({}-{})", environment.cli_version(), environment.os(), environment.cpu_arch())
+          ),
+          (MessageType::INFO, "Server ready.".to_string())
+        ]
+      );
+    });
+  }
+
   fn setup_backend(environment: TestEnvironment) -> (Backend<TestEnvironment>, JoinHandle<()>, Arc<TestClient>) {
     setup_backend_with_config(environment, None)
   }
 
   fn setup_backend_with_config(environment: TestEnvironment, config_override: Option<PathBuf>) -> (Backend<TestEnvironment>, JoinHandle<()>, Arc<TestClient>) {
+    setup_backend_with_options(environment, config_override, false)
+  }
+
+  fn setup_backend_with_options(
+    environment: TestEnvironment,
+    config_override: Option<PathBuf>,
+    no_gitignore: bool,
+  ) -> (Backend<TestEnvironment>, JoinHandle<()>, Arc<TestClient>) {
     let plugin_cache = PluginCache::new(environment.clone());
     let plugin_resolver = Rc::new(PluginResolver::new(environment.clone(), plugin_cache));
     let (tx, rx) = mpsc::unbounded_channel();
-    let recv_task = start_message_handler(&environment, &plugin_resolver, config_override, rx);
+    let recv_task = start_message_handler(&environment, &plugin_resolver, config_override, no_gitignore, rx);
     let test_client = Arc::new(TestClient::default());
     (Backend::new(ClientWrapper::new(test_client.clone()), environment, tx), recv_task, test_client)
   }

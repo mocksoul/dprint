@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
-use anyhow::Result;
 use anyhow::bail;
+use anyhow::Result;
 use clap::ArgMatches;
 use thiserror::Error;
 
@@ -125,7 +125,7 @@ pub enum SubCommand {
   Help(String),
   EditorInfo,
   EditorService(EditorServiceSubCommand),
-  Lsp,
+  Lsp(LspSubCommand),
   StdInFmt(StdInFmtSubCommand),
   Completions(clap_complete::Shell),
   Upgrade,
@@ -156,7 +156,7 @@ impl SubCommand {
       | SubCommand::Version
       | SubCommand::License
       | SubCommand::Help(_)
-      | SubCommand::Lsp
+      | SubCommand::Lsp(_)
       | SubCommand::EditorInfo
       | SubCommand::EditorService(_)
       | SubCommand::Completions(_)
@@ -239,6 +239,11 @@ pub struct OutputFormatTimesSubCommand {
 #[derive(Debug, PartialEq, Eq)]
 pub struct EditorServiceSubCommand {
   pub parent_pid: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LspSubCommand {
+  pub no_gitignore: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -435,7 +440,9 @@ fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader:
     ("editor-service", matches) => SubCommand::EditorService(EditorServiceSubCommand {
       parent_pid: matches.get_one::<String>("parent-pid").and_then(|v| v.parse::<u32>().ok()).unwrap(),
     }),
-    ("lsp", _) => SubCommand::Lsp,
+    ("lsp", matches) => SubCommand::Lsp(LspSubCommand {
+      no_gitignore: matches.get_flag("no-gitignore"),
+    }),
     ("completions", matches) => SubCommand::Completions(matches.get_one::<clap_complete::Shell>("shell").unwrap().to_owned()),
     ("upgrade", _) => SubCommand::Upgrade,
     #[cfg(target_os = "windows")]
@@ -884,6 +891,12 @@ EXAMPLES:
     .subcommand(
       Command::new("lsp")
       .about("Starts up a language server for formatting files.")
+      .arg(
+        Arg::new("no-gitignore")
+          .long("no-gitignore")
+          .help("Format files that are gitignored. The editor has already decided which file to format, so the gitignore only gets in the way.")
+          .action(clap::ArgAction::SetTrue)
+      )
     )
     .arg(
       Arg::new("config")

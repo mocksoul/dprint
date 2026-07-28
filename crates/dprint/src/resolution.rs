@@ -423,13 +423,17 @@ impl<TEnvironment: Environment> PluginsScope<TEnvironment> {
     Rc::new(move |host_request| scope.format(host_request))
   }
 
-  pub fn can_format_for_editor(&self, file_path: &Path) -> bool {
+  pub fn can_format_for_editor(&self, file_path: &Path, no_gitignore: bool) -> bool {
     let mut file_matcher_borrow = self.cached_editor_file_matcher.borrow_mut();
     if file_matcher_borrow.is_none() {
       let Some(config) = &self.config else {
         return false;
       };
-      let matcher = match FileMatcher::new(self.environment.clone(), config, &FilePatternArgs::default(), &config.base_path) {
+      let args = FilePatternArgs {
+        no_gitignore,
+        ..Default::default()
+      };
+      let matcher = match FileMatcher::new(self.environment.clone(), config, &args, &config.base_path) {
         Ok(matcher) => matcher,
         Err(err) => {
           log_warn!(self.environment, "Error creating file matcher: {}", err);

@@ -258,7 +258,7 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
       .map(|p| p.into_path_buf())
       .unwrap_or(file_path.to_path_buf());
     log_debug!(self.environment, "Checking can format: {}", file_path.display());
-    Ok(self.plugins_scope.as_ref().map(|s| s.can_format_for_editor(&file_path)).unwrap_or(false))
+    Ok(self.plugins_scope.as_ref().map(|s| s.can_format_for_editor(&file_path, false)).unwrap_or(false))
   }
 
   async fn ensure_latest_config(&mut self) -> Result<Rc<ResolvedConfig>> {
