@@ -28,17 +28,28 @@ pub struct LspPluginsScopeContainer<TEnvironment: Environment> {
   config_override: Option<PathBuf>,
   /// Workspace folders reported by the editor, most specific first.
   workspace_folders: RefCell<Vec<CanonicalizedPathBuf>>,
+  no_gitignore: bool,
 }
 
 impl<TEnvironment: Environment> LspPluginsScopeContainer<TEnvironment> {
-  pub fn new(environment: TEnvironment, plugin_resolver: Rc<plugins::PluginResolver<TEnvironment>>, config_override: Option<PathBuf>) -> Self {
+  pub fn new(
+    environment: TEnvironment,
+    plugin_resolver: Rc<plugins::PluginResolver<TEnvironment>>,
+    config_override: Option<PathBuf>,
+    no_gitignore: bool,
+  ) -> Self {
     Self {
       environment,
       plugin_resolver,
       plugins_scope_by_config: Default::default(),
       config_override,
       workspace_folders: Default::default(),
+      no_gitignore,
     }
+  }
+
+  pub fn no_gitignore(&self) -> bool {
+    self.no_gitignore
   }
 
   /// Stores the workspace folders, sorted so that the deepest folder comes
