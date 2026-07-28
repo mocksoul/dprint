@@ -11,6 +11,7 @@ use crate::configuration::ResolvedConfigPathWithText;
 use crate::configuration::get_default_config_file_in_ancestor_directories;
 use crate::configuration::resolve_config_from_path_with_bytes;
 use crate::configuration::resolve_global_config_path_and_text;
+use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
 use crate::plugins;
 use crate::resolution::PluginsScope;
@@ -25,6 +26,8 @@ pub struct LspPluginsScopeContainer<TEnvironment: Environment> {
   plugin_resolver: Rc<plugins::PluginResolver<TEnvironment>>,
   plugins_scope_by_config: RefCell<HashMap<String, Rc<ScopeCell<TEnvironment>>>>,
   config_override: Option<PathBuf>,
+  /// Workspace folders reported by the editor, most specific first.
+  workspace_folders: RefCell<Vec<CanonicalizedPathBuf>>,
 }
 
 impl<TEnvironment: Environment> LspPluginsScopeContainer<TEnvironment> {
@@ -34,7 +37,28 @@ impl<TEnvironment: Environment> LspPluginsScopeContainer<TEnvironment> {
       plugin_resolver,
       plugins_scope_by_config: Default::default(),
       config_override,
+      workspace_folders: Default::default(),
     }
+  }
+
+  /// Stores the workspace folders, sorted so that the deepest folder comes
+  /// first. A nested folder is a better match than the root it sits in.
+  pub fn set_workspace_folders(&self, folders: impl IntoIterator<Item = CanonicalizedPathBuf>) {
+    let mut folders = folders.into_iter().collect::<Vec<_>>();
+    folders.sort_by_key(|folder| std::cmp::Reverse(folder.as_ref().components().count()));
+    *self.workspace_folders.borrow_mut() = folders;
+  }
+
+  /// The workspace folder containing `dir_path`, falling back to the cwd when
+  /// the file lives outside every folder (or the editor reported none).
+  fn base_path_for(&self, dir_path: &Path) -> CanonicalizedPathBuf {
+    self
+      .workspace_folders
+      .borrow()
+      .iter()
+      .find(|folder| dir_path.starts_with(folder.as_ref() as &Path))
+      .cloned()
+      .unwrap_or_else(|| self.environment.cwd())
   }
 
   pub async fn shutdown(&self) {
@@ -47,7 +71,12 @@ impl<TEnvironment: Environment> LspPluginsScopeContainer<TEnvironment> {
       let path = self.environment.canonicalize(path).context("failed resolving --config path")?;
       let content = self.environment.read_file(&path).context("failed resolving --config path")?;
       Some(ResolvedConfigPathWithText {
-        base_path: path.parent().unwrap_or_else(|| path.clone()),
+        // An explicit --config may live anywhere, so its own directory says
+        // nothing about the code being formatted. Anchor the config's globs to
+        // the workspace the file belongs to instead -- that is what the user
+        // means by `docs/**/*.md`, and it matches how the CLI resolves globs
+        // relative to the directory it runs in.
+        base_path: self.base_path_for(dir_path),
         source: PathSource::new_local(path),
         is_first_download: false,
         content,

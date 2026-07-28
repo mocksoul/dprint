@@ -25,6 +25,7 @@ use tower_lsp::lsp_types::CompletionOptions;
 use tower_lsp::lsp_types::CompletionParams;
 use tower_lsp::lsp_types::CompletionResponse;
 use tower_lsp::lsp_types::DidChangeTextDocumentParams;
+use tower_lsp::lsp_types::DidChangeWorkspaceFoldersParams;
 use tower_lsp::lsp_types::DidCloseTextDocumentParams;
 use tower_lsp::lsp_types::DidOpenTextDocumentParams;
 use tower_lsp::lsp_types::DocumentFormattingParams;
@@ -43,9 +44,13 @@ use tower_lsp::lsp_types::TextDocumentSyncCapability;
 use tower_lsp::lsp_types::TextDocumentSyncKind;
 use tower_lsp::lsp_types::TextDocumentSyncOptions;
 use tower_lsp::lsp_types::TextEdit;
+use tower_lsp::lsp_types::WorkspaceFolder;
+use tower_lsp::lsp_types::WorkspaceFoldersServerCapabilities;
+use tower_lsp::lsp_types::WorkspaceServerCapabilities;
 use url::Url;
 
 use crate::arg_parser::CliArgs;
+use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
 use crate::plugins::PluginResolver;
 
@@ -150,6 +155,7 @@ struct ConfigEditorRequest {
 }
 
 enum ChannelMessage {
+  SetWorkspaceFolders(Vec<CanonicalizedPathBuf>),
   Format(EditorFormatRequest, oneshot::Sender<Result<Option<Vec<TextEdit>>>>),
   Completion(ConfigEditorRequest, oneshot::Sender<Option<Vec<CompletionItem>>>),
   Hover(ConfigEditorRequest, oneshot::Sender<Option<Hover>>),
@@ -256,6 +262,9 @@ fn start_message_handler<TEnvironment: Environment>(
     let mut pending_tokens = PendingTokens::default();
     while let Some(message) = rx.recv().await {
       match message {
+        ChannelMessage::SetWorkspaceFolders(folders) => {
+          scope_container.set_workspace_folders(folders);
+        }
         ChannelMessage::Format(request, sender) => {
           let token_guard = pending_tokens.insert(request.token.clone());
           let concurrency_limiter = concurrency_limiter.clone();
@@ -300,6 +309,8 @@ fn start_message_handler<TEnvironment: Environment>(
 
 struct State<TEnvironment: Environment> {
   documents: Documents<TEnvironment>,
+  /// Kept as-is from the editor so folder removals can be matched by uri.
+  workspace_folders: Vec<WorkspaceFolder>,
 }
 
 struct Backend<TEnvironment: Environment> {
@@ -317,6 +328,7 @@ impl<TEnvironment: Environment> Backend<TEnvironment> {
       sender,
       state: Mutex::new(State {
         documents: Documents::new(environment),
+        workspace_folders: Vec::new(),
       }),
     }
   }
@@ -368,6 +380,14 @@ impl<TEnvironment: Environment> LanguageServer for Backend<TEnvironment> {
       start_parent_process_checker_task(parent_id);
     }
 
+    if let Some(folders) = &params.workspace_folders {
+      self.state.lock().workspace_folders = folders.clone();
+    }
+    let folders = workspace_folder_paths(&self.environment, &params);
+    if !folders.is_empty() {
+      let _ = self.sender.send(ChannelMessage::SetWorkspaceFolders(folders));
+    }
+
     Ok(InitializeResult {
       server_info: Some(ServerInfo {
         name: "dprint".to_string(),
@@ -390,6 +410,13 @@ impl<TEnvironment: Environment> LanguageServer for Backend<TEnvironment> {
           ..Default::default()
         }),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        workspace: Some(WorkspaceServerCapabilities {
+          workspace_folders: Some(WorkspaceFoldersServerCapabilities {
+            supported: Some(true),
+            change_notifications: Some(OneOf::Left(true)),
+          }),
+          ..Default::default()
+        }),
         ..ServerCapabilities::default()
       },
     })
@@ -403,6 +430,20 @@ impl<TEnvironment: Environment> LanguageServer for Backend<TEnvironment> {
       self.environment.cpu_arch()
     ));
     self.client.log_info("Server ready.".to_string());
+  }
+
+  async fn did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
+    let mut folders = self.state.lock().workspace_folders.clone();
+    folders.retain(|folder| !params.event.removed.iter().any(|removed| removed.uri == folder.uri));
+    folders.extend(params.event.added);
+
+    let paths = folders
+      .iter()
+      .filter_map(|folder| url_to_file_path(&folder.uri))
+      .filter_map(|path| self.environment.canonicalize(path).ok())
+      .collect();
+    self.state.lock().workspace_folders = folders;
+    let _ = self.sender.send(ChannelMessage::SetWorkspaceFolders(paths));
   }
 
   async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -512,6 +553,27 @@ impl<TEnvironment: Environment> LanguageServer for Backend<TEnvironment> {
     };
     Ok(())
   }
+}
+
+/// The workspace roots the editor opened, used to anchor config globs.
+///
+/// `workspaceFolders` supersedes `rootUri`, which supersedes `rootPath`, but
+/// clients only send what they support, so try each in turn. Folders that don't
+/// exist are dropped: canonicalizing keeps comparisons against real file paths
+/// honest when symlinks are involved.
+fn workspace_folder_paths<TEnvironment: Environment>(environment: &TEnvironment, params: &InitializeParams) -> Vec<CanonicalizedPathBuf> {
+  let paths: Vec<PathBuf> = match &params.workspace_folders {
+    Some(folders) if !folders.is_empty() => folders.iter().filter_map(|folder| url_to_file_path(&folder.uri)).collect(),
+    #[allow(deprecated)]
+    _ => params
+      .root_uri
+      .as_ref()
+      .and_then(url_to_file_path)
+      .or_else(|| params.root_path.as_ref().map(PathBuf::from))
+      .into_iter()
+      .collect(),
+  };
+  paths.into_iter().filter_map(|path| environment.canonicalize(path).ok()).collect()
 }
 
 /// Attempts to convert a specifier to a file path. By default, uses the Url
@@ -1153,6 +1215,148 @@ mod test {
 
           // should format using the overridden config (ending "custom"), not the default (ending "default")
           let file_uri = Url::parse("file:///custom/file.txt").unwrap();
+          did_open!(backend, file_uri, "testing");
+          assert_format!(
+            backend,
+            file_uri,
+            Some(vec![TextEdit {
+              range: Range::new(Position::new(0, 7), Position::new(0, 7)),
+              new_text: "_custom".to_string()
+            }])
+          );
+
+          backend.shutdown().await.unwrap();
+        }
+      });
+
+      try_join!(recv_task, run_test_task).unwrap();
+
+      assert_eq!(
+        test_client.take_messages(),
+        vec![
+          (
+            MessageType::INFO,
+            format!("dprint {} ({}-{})", environment.cli_version(), environment.os(), environment.cpu_arch())
+          ),
+          (MessageType::INFO, "Server ready.".to_string())
+        ]
+      );
+    });
+  }
+
+  #[test]
+  fn should_format_with_config_override_outside_the_workspace() {
+    // A shared config lives outside any project, so its own directory contains
+    // none of the files being formatted.
+    let environment = TestEnvironmentBuilder::new()
+      .add_remote_wasm_plugin()
+      .with_default_config(|c| {
+        c.add_remote_wasm_plugin().add_includes("**/*.txt");
+      })
+      .with_local_config("/shared/dprint.json", |c| {
+        c.add_remote_wasm_plugin()
+          .add_includes("**/*.txt")
+          .add_config_section("test-plugin", r#"{"ending": "custom"}"#);
+      })
+      .initialize()
+      .build();
+
+    environment.clone().run_in_runtime(async move {
+      let (backend, recv_task, test_client) = setup_backend_with_config(environment.clone(), Some(PathBuf::from("/shared/dprint.json")));
+      let backend = Rc::new(backend);
+      let run_test_task = dprint_core::async_runtime::spawn({
+        async move {
+          backend
+            .initialize(InitializeParams {
+              process_id: Some(std::process::id()),
+              workspace_folders: Some(vec![WorkspaceFolder {
+                uri: Url::parse("file:///project").unwrap(),
+                name: "project".to_string(),
+              }]),
+              ..Default::default()
+            })
+            .await
+            .unwrap();
+          backend.initialized(InitializedParams {}).await;
+
+          // `**/*.txt` is anchored to the workspace folder, so a file in the
+          // project matches even though it is nowhere near the config.
+          let file_uri = Url::parse("file:///project/file.txt").unwrap();
+          did_open!(backend, file_uri, "testing");
+          assert_format!(
+            backend,
+            file_uri,
+            Some(vec![TextEdit {
+              range: Range::new(Position::new(0, 7), Position::new(0, 7)),
+              new_text: "_custom".to_string()
+            }])
+          );
+
+          backend.shutdown().await.unwrap();
+        }
+      });
+
+      try_join!(recv_task, run_test_task).unwrap();
+
+      assert_eq!(
+        test_client.take_messages(),
+        vec![
+          (
+            MessageType::INFO,
+            format!("dprint {} ({}-{})", environment.cli_version(), environment.os(), environment.cpu_arch())
+          ),
+          (MessageType::INFO, "Server ready.".to_string())
+        ]
+      );
+    });
+  }
+
+  #[test]
+  fn should_pick_the_nearest_workspace_folder_for_nested_workspaces() {
+    // Two folders where one nests inside the other. The `includes` only matches
+    // below a `src` directory, so the wrong base makes the file unformattable
+    // instead of merely formatting it differently.
+    let environment = TestEnvironmentBuilder::new()
+      .add_remote_wasm_plugin()
+      .with_default_config(|c| {
+        c.add_remote_wasm_plugin().add_includes("**/*.txt");
+      })
+      .with_local_config("/shared/dprint.json", |c| {
+        c.add_remote_wasm_plugin()
+          .add_includes("src/**/*.txt")
+          .add_config_section("test-plugin", r#"{"ending": "custom"}"#);
+      })
+      .initialize()
+      .build();
+
+    environment.clone().run_in_runtime(async move {
+      let (backend, recv_task, test_client) = setup_backend_with_config(environment.clone(), Some(PathBuf::from("/shared/dprint.json")));
+      let backend = Rc::new(backend);
+      let run_test_task = dprint_core::async_runtime::spawn({
+        async move {
+          backend
+            .initialize(InitializeParams {
+              process_id: Some(std::process::id()),
+              // outer folder listed first: order must not decide the match
+              workspace_folders: Some(vec![
+                WorkspaceFolder {
+                  uri: Url::parse("file:///repo").unwrap(),
+                  name: "repo".to_string(),
+                },
+                WorkspaceFolder {
+                  uri: Url::parse("file:///repo/nested").unwrap(),
+                  name: "nested".to_string(),
+                },
+              ]),
+              ..Default::default()
+            })
+            .await
+            .unwrap();
+          backend.initialized(InitializedParams {}).await;
+
+          // Relative to /repo/nested this is `src/file.txt` and matches;
+          // relative to /repo it is `nested/src/file.txt` and does not.
+          let file_uri = Url::parse("file:///repo/nested/src/file.txt").unwrap();
           did_open!(backend, file_uri, "testing");
           assert_format!(
             backend,
